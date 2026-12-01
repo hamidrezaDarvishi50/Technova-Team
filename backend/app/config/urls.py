@@ -35,6 +35,7 @@ urlpatterns = [
     path("lead/", include("leads.urls")),
     path("customers/", include("customers.urls")),
     path("task/", include("tasks.urls")),
+    path("chat/", include("chat.urls")),
 ]
 
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

@@ -12,3 +12,6 @@ requests
 redis
 celery[redis]
 openpyxl
+channels>=4.1,<5
+channels-redis>=4.2,<5
+daphne>=4.1,<5

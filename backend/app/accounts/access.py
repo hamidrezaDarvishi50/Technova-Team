@@ -25,7 +25,8 @@ SECTIONS = [
     "customers",
     "leads",
     "tasks",
-    "blogs"
+    "blogs",
+    "chat"
 ]
 ACTIONS = ["view", "create", "edit", "delete"]
 

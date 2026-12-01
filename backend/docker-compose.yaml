@@ -5,12 +5,14 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        DOCKER_REG: ${DOCKER_REG}
+        DOCKER_REG: ${DOCKER_REG:-}
     container_name: "technova_app"
     command: web
     volumes:
       - ./app:/home/app
       - ./media:/home/app/media
+      # فایل‌های خصوصی چت (جدا از media عمومی). روی سیستم خودت می‌ماند و با ساخت دوباره‌ی کانتینر پاک نمی‌شود
+      - ./private_media:/home/app/private_media
     ports:
       - "${APP_PORT}:${APP_PORT}"
     env_file:
@@ -64,11 +66,40 @@ services:
       redis:
         condition: service_started
 
+  # زمان‌بند Celery: فقط تسک‌ها را سر وقت به worker می‌دهد (لغو سفارش‌های منقضی،
+  # ساخت وظایف تکرارشونده). بدون این سرویس، CELERY_BEAT_SCHEDULE هیچ‌وقت اجرا نمی‌شود.
+  # باید فقط یک نمونه از آن اجرا شود.
+  celery_beat:
+    image: technova_celery
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        DOCKER_REG: ${DOCKER_REG:-}
+    container_name: technova_celery_beat
+    # فایل وضعیت beat داخل کانتینر نگه داشته می‌شود تا در پوشه‌ی پروژه فایل اضافه نسازد
+    command: celery -A config beat --loglevel=info -s /tmp/celerybeat-schedule
+    volumes:
+      - ./app:/home/app
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: db
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
   db:
     image: postgres:17
     container_name: technova_db
     ports:
-      - "5432:5432"
+      # فقط از خود سیستم قابل دسترسی است (برای pgAdmin و ...)، نه از شبکه
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: $POSTGRES_DB
       POSTGRES_USER: $POSTGRES_USER
@@ -85,7 +116,8 @@ services:
     image: redis:7-alpine
     container_name: "technova_redis"
     ports:
-      - "6379:6379"
+      # Redis رمز ندارد؛ پس فقط روی خود سیستم باز است نه کل شبکه
+      - "127.0.0.1:6379:6379"
 
 volumes:
   db_data: {}

@@ -60,6 +60,7 @@ INSTALLED_APPS = [
     "leads",
     "customers",
     "tasks",
+    "chat",
 ]
 
 MIDDLEWARE = [
@@ -190,7 +191,7 @@ CELERY_BEAT_SCHEDULE = {
 CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
-        "LOCATION": "redis://redis:6379/1",
+        "LOCATION": REDIS_URL,
     }
 }
 
@@ -233,3 +234,7 @@ SPECTACULAR_SETTINGS = {
 
 MEDIA_ROOT = BASE_DIR / "media"
 MEDIA_URL = "/media/"
+CHAT_FILES_ROOT = BASE_DIR / "private_media" / "chat"
+
+
+TIME_ZONE = "Asia/Tehran"
