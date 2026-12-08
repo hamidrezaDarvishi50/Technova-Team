@@ -14,16 +14,25 @@ echo "Connected to PostgreSQL"
 if [ "${1:-web}" = "web" ]; then
   python /home/app/manage.py migrate --noinput
 
-  echo "Starting Gunicorn..."
-  exec gunicorn config.wsgi:application \
-    --name product-gunicorn \
-    --bind "0.0.0.0:${APP_PORT:-8000}" \
-    --workers "${GUNICORN_WORKER_NUMBER:-3}" \
-    --pythonpath "/home/app/" \
-    --log-level=info \
-    --log-file=- \
-    --timeout "${GUNICORN_TIMEOUT:-120}" \
-    --reload
+  # echo "Starting Gunicorn..."
+  # exec gunicorn config.wsgi:application \
+  #   --name product-gunicorn \
+  #   --bind "0.0.0.0:${APP_PORT:-8000}" \
+  #   --workers "${GUNICORN_WORKER_NUMBER:-3}" \
+  #   --pythonpath "/home/app/" \
+  #   --log-level=info \
+  #   --log-file=- \
+  #   --timeout "${GUNICORN_TIMEOUT:-120}" \
+  #   --reload
+
+  echo "Starting Daphne (ASGI)..."
+  cd /home/app
+  exec daphne \
+    --bind 0.0.0.0 \
+    --port "${APP_PORT:-8000}" \
+    --proxy-headers \
+    --access-log - \
+    config.asgi:application
 fi
 
 # Run the command passed by Docker Compose (e.g. Celery)

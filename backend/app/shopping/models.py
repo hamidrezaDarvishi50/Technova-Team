@@ -101,6 +101,10 @@ class Order(models.Model):
     items_price = models.PositiveIntegerField()
     total_price = models.PositiveIntegerField()  # items_price - discount_amount + shipping_price
 
+    # True یعنی موجودی این سفارش رزرو شده و هنوز آزاد/کم نشده است (سفارش‌های pending/paid/shipped)
+    stock_reserved = models.BooleanField(default=False)
+
+
     paid_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -158,3 +162,30 @@ class ShopSettings(models.Model):
     def load(cls):
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+
+
+# --------------------------------------------------------------------------
+# تاریخچه‌ی تغییر وضعیت سفارش (فقط افزوده می‌شود؛ ویرایش/حذف نمی‌شود)
+# --------------------------------------------------------------------------
+class OrderStatusLog(models.Model):
+    class ActorType(models.TextChoices):
+        CUSTOMER = "customer", "Customer"
+        STAFF = "staff", "Staff"
+        SYSTEM = "system", "System"  # مثل لغو خودکار بعد از مهلت پرداخت
+
+    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="status_logs")
+    from_status = models.CharField(max_length=20, blank=True)  # خالی = ثبت سفارش
+    to_status = models.CharField(max_length=20)
+    actor_type = models.CharField(max_length=10, choices=ActorType.choices)
+    # عکس لحظه‌ای (نه FK): با حذف کارمند، تاریخچه‌ی سفارش از بین نمی‌رود
+    actor_id = models.PositiveIntegerField(null=True, blank=True)
+    actor_name = models.CharField(max_length=100, blank=True)
+    note = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+    def __str__(self):
+        return f"Order #{self.order_id}: {self.from_status or '-'} -> {self.to_status}"

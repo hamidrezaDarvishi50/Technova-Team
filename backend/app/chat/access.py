@@ -1,3 +1,4 @@
+# chat/access.py
 # بررسی دسترسی به گفتگو. این‌جا هیچ استثنایی برای ادمین نیست: گفتگوی direct فقط برای دو عضوش.
 
 from accounts.models import Customer

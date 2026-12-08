@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 from pathlib import Path
 import os
 from datetime import timedelta
+import re
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -38,6 +39,7 @@ ALLOWED_HOSTS = [
 # Application definition
 
 INSTALLED_APPS = [
+    "daphne",
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -99,6 +101,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'config.wsgi.application'
+ASGI_APPLICATION = "config.asgi.application"
 
 
 # Database
@@ -140,7 +143,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+TIME_ZONE = "Asia/Tehran"
 
 USE_I18N = True
 
@@ -156,8 +159,6 @@ STATIC_URL = 'static/'
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
-
-
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -232,9 +233,31 @@ SPECTACULAR_SETTINGS = {
     'VERSION': '1.0.0',
 }
 
+
 MEDIA_ROOT = BASE_DIR / "media"
 MEDIA_URL = "/media/"
 CHAT_FILES_ROOT = BASE_DIR / "private_media" / "chat"
 
 
-TIME_ZONE = "Asia/Tehran"
+
+CHANNEL_REDIS_URL = re.sub(r"/\d+$", "", REDIS_URL.rstrip("/")) + "/3"
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {"hosts": [CHANNEL_REDIS_URL]},
+    }
+}
+
+# آدرس فرانت‌اند که اجازه‌ی اتصال WebSocket دارد
+CHAT_WS_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "CHAT_WS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://192.168.100.108:3000",
+    ).split(",")
+    if o.strip()
+]
+
+CHAT_VAPID_PUBLIC_KEY = os.getenv("CHAT_VAPID_PUBLIC_KEY", "")
+CHAT_VAPID_PRIVATE_KEY = os.getenv("CHAT_VAPID_PRIVATE_KEY", "")
+CHAT_VAPID_SUBJECT = os.getenv("CHAT_VAPID_SUBJECT", "mailto:admin@example.com")

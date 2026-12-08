@@ -1,21 +1,27 @@
+# chat/views.py  (فاز ۱: REST)
+#
 # دسترسی:
 #  - مشتری: فقط گفتگوی پشتیبانیِ خودش.
 #  - کارمند: نیازمند chat.view؛ ارسال پیام و شروع چت مستقیم نیازمند chat.create.
 #  - گفتگوی direct فقط برای دو عضوش است (حتی ادمین هم نمی‌بیند).
 #  - ویرایش/حذف پیام فقط توسط خودِ فرستنده.
 
+import logging
+
 from accounts.models import Customer, User
+from django.conf import settings
+from django.core.cache import cache
 from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, Throttled, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import services
+from . import presence, push, services
 from .access import get_conversation, is_sender
 from .authentication import ChatJWTAuthentication
 from .models import Attachment, Conversation, ConversationMember, Message
@@ -31,10 +37,13 @@ from .serializers import (
     MessageQuerySerializer,
     MessageSerializer,
     PaginatedConversationSerializer,
+    PushSubscribeSerializer,
+    PushUnsubscribeSerializer,
     ReadSerializer,
     StaffBriefSerializer,
     display_name,
 )
+from .ws_tickets import TICKET_TTL, issue_ticket
 
 CHAT_TAG = ["Chat"]
 AUTH_ERRORS = {
@@ -196,7 +205,7 @@ class StaffListView(ChatBaseView):
                 Q(first_name__icontains=token) | Q(last_name__icontains=token) | Q(username__icontains=token)
             )
         data = [
-            {"id": u.id, "name": display_name(u), "role": u.role.name}
+            {"id": u.id, "name": display_name(u), "role": u.role.name, **presence.snapshot("user", u.id)}
             for u in users.order_by("first_name", "last_name", "id")
             if u.has_permission(CHAT_SECTION, "view")  # دسترسی در JSON ذخیره است، پس در پایتون فیلتر می‌شود
         ]
@@ -376,6 +385,12 @@ class ConversationReadView(ChatBaseView):
 # --------------------------------------------------------------------------
 # دانلود فایل
 # --------------------------------------------------------------------------
+audit_log = logging.getLogger("chat.audit")
+SAFE_INLINE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+DOWNLOAD_LIMIT = 120  # در هر پنجره
+DOWNLOAD_WINDOW = 60  # ثانیه
+
+
 class AttachmentDownloadView(ChatBaseView):
     @extend_schema(
         tags=CHAT_TAG,
@@ -388,16 +403,29 @@ class AttachmentDownloadView(ChatBaseView):
         responses={200: OpenApiResponse(description="فایل"), 404: OpenApiResponse(description="پیدا نشد"), **AUTH_ERRORS},
     )
     def get(self, request, pk):
+        self._throttle(request)
         attachment = get_object_or_404(Attachment.objects.select_related("message"), pk=pk)
         get_conversation(request.user, attachment.message.conversation_id)
         if attachment.message.is_deleted:
             raise NotFound()
 
-        inline = request.query_params.get("inline") == "1" and attachment.kind == Attachment.Kind.IMAGE
+        # inline فقط برای تصاویرِ allowlist (هرگز svg/html)؛ بقیه همیشه attachment
+        inline = (
+            request.query_params.get("inline") == "1"
+            and attachment.kind == Attachment.Kind.IMAGE
+            and attachment.content_type in SAFE_INLINE_TYPES
+        )
         try:
             handle = attachment.file.open("rb")
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             raise NotFound()
+        audit_log.info(
+            "download attachment=%s conversation=%s actor=%s:%s",
+            attachment.pk,
+            attachment.message.conversation_id,
+            "customer" if isinstance(request.user, Customer) else "user",
+            request.user.pk,
+        )
         response = FileResponse(
             handle,
             as_attachment=not inline,
@@ -406,5 +434,87 @@ class AttachmentDownloadView(ChatBaseView):
         )
         response["X-Content-Type-Options"] = "nosniff"
         response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        response["X-Frame-Options"] = "DENY"
+        response["Referrer-Policy"] = "no-referrer"
         response["Cache-Control"] = "private, no-store"
         return response
+
+    @staticmethod
+    def _throttle(request):
+        """سقف دانلود برای هر کاربر: جلوگیری از خالی‌کردن فایل‌ها با توکن دزدیده‌شده یا اسکریپت."""
+        kind = "customer" if isinstance(request.user, Customer) else "user"
+        key = f"chat:dl:{kind}:{request.user.pk}"
+        cache.add(key, 0, DOWNLOAD_WINDOW)
+        try:
+            count = cache.incr(key)
+        except ValueError:
+            count, _ = 1, cache.set(key, 1, DOWNLOAD_WINDOW)
+        if count > DOWNLOAD_LIMIT:
+            raise Throttled(wait=DOWNLOAD_WINDOW, detail="تعداد دانلود بیش از حد است؛ کمی بعد دوباره تلاش کن.")
+
+
+# --------------------------------------------------------------------------
+# WebSocket
+# --------------------------------------------------------------------------
+class WsTicketView(ChatBaseView):
+    @extend_schema(
+        tags=CHAT_TAG,
+        summary="گرفتن تیکت یک‌بارمصرف برای اتصال WebSocket",
+        description=(
+            "پاسخ: ticket (۳۰ ثانیه اعتبار، فقط یک بار). سپس به "
+            "`ws(s)://<host>/ws/chat/?ticket=<ticket>` وصل شوید. برای هر اتصال (و هر reconnect) تیکت تازه بگیرید."
+        ),
+        request=None,
+        responses={200: OpenApiResponse(description="{ticket, expires_in}"), **AUTH_ERRORS},
+    )
+    def post(self, request):
+        return Response({"ticket": issue_ticket(request.user), "expires_in": TICKET_TTL})
+
+
+# --------------------------------------------------------------------------
+# Web Push (کاربر آفلاین)
+# --------------------------------------------------------------------------
+class PushPublicKeyView(ChatBaseView):
+    @extend_schema(
+        tags=CHAT_TAG,
+        summary="کلید عمومی VAPID (برای pushManager.subscribe)",
+        description="`enabled=false` یعنی سرور هنوز کلید VAPID ندارد؛ فرانت اشتراک نگیرد.",
+        responses={200: OpenApiResponse(description="{enabled, public_key}"), **AUTH_ERRORS},
+    )
+    def get(self, request):
+        if not push.is_enabled():
+            return Response({"enabled": False, "public_key": None})
+        return Response({"enabled": True, "public_key": settings.CHAT_VAPID_PUBLIC_KEY})
+
+
+class PushSubscribeView(ChatBaseView):
+    @extend_schema(
+        tags=CHAT_TAG,
+        summary="ثبت اشتراک Web Push این دستگاه",
+        description="بدنه همان `subscription.toJSON()` مرورگر است. تکراری بودن endpoint مشکلی ندارد (به‌روزرسانی می‌شود).",
+        request=PushSubscribeSerializer,
+        responses={204: OpenApiResponse(description="ثبت شد"), 400: OpenApiResponse(description="نامعتبر"), **AUTH_ERRORS},
+    )
+    def post(self, request):
+        serializer = PushSubscribeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        endpoint = push.validate_endpoint(data["endpoint"])
+        p256dh = push.validate_key("p256dh", data["keys"]["p256dh"], 200)
+        auth = push.validate_key("auth", data["keys"]["auth"], 100)
+        push.subscribe(request.user, endpoint, p256dh, auth, request.META.get("HTTP_USER_AGENT", ""))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class PushUnsubscribeView(ChatBaseView):
+    @extend_schema(
+        tags=CHAT_TAG,
+        summary="لغو اشتراک Web Push (هنگام خروج از حساب حتماً صدا بزنید)",
+        request=PushUnsubscribeSerializer,
+        responses={204: OpenApiResponse(description="لغو شد"), **AUTH_ERRORS},
+    )
+    def post(self, request):
+        serializer = PushUnsubscribeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        push.unsubscribe(request.user, serializer.validated_data["endpoint"])
+        return Response(status=status.HTTP_204_NO_CONTENT)

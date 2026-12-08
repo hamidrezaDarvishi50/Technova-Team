@@ -9,8 +9,7 @@ from rest_framework.views import APIView
 from rest_framework.exceptions import ValidationError
 from django.shortcuts import get_object_or_404
 
-
-from django.db.models import BigIntegerField, ExpressionWrapper, F, ProtectedError, Q
+from django.db.models import BigIntegerField, ExpressionWrapper, F, ProtectedError, Q, RestrictedError
 from django.db.models.functions import Cast
 
 from drf_spectacular.utils import extend_schema, OpenApiResponse, OpenApiParameter
@@ -145,7 +144,20 @@ class CategoryDetailView(PublicReadAdminWriteMixin, APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-FAVORITE_TAG = ["Favorite"]
+    def delete(self, request, slug):   # یا pk، هر چی توی urls هست
+        category = get_object_or_404(Category, slug=slug)
+        image = category.image
+        try:
+            category.delete()
+        except (ProtectedError, RestrictedError):
+            return Response(
+                {"detail": "این دسته‌بندی محصول دارد و قابل حذف نیست."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if image:
+            image.delete(save=False)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+    FAVORITE_TAG = ["Favorite"]
 
 class FavoriteBaseView(APIView):
     authentication_classes = [CustomerJWTAuthentication]

@@ -1,20 +1,30 @@
-from django.shortcuts import render
-
-# Create your views here.
+# به views.py اپ products اضافه کن (importهای تکراری را ادغام کن)
 
 from accounts.authentication import CustomerJWTAuthentication, UserJWTAuthentication
-from accounts.permission import IsAdminRole, IsCustomer, HasSectionPermission
+from accounts.pagination import PAGE_PARAMS, paginate, paginated
+from accounts.permission import IsAdminRole, IsCustomer
 from django.db import IntegrityError
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.permissions import SAFE_METHODS, AllowAny
 from rest_framework.response import Response
-from rest_framework.request import Request
 from rest_framework.views import APIView
-from .models import Comment
-from products.models import Product
-from .serializers import *
+
+from .models import Comment, Product
+from .serializers import (
+    CommentAdminSerializer,
+    CommentAdminUpdateSerializer,
+    CommentCreateSerializer,
+    CommentFilterSerializer,
+    CommentMineSerializer,
+    CommentPublicSerializer,
+    CommentUpdateSerializer,
+)
+
+PaginatedCommentPublicList = paginated(CommentPublicSerializer)
+PaginatedCommentMineList = paginated(CommentMineSerializer)
+PaginatedCommentAdminList = paginated(CommentAdminSerializer)
 
 COMMENT_TAG = ["Comment"]
 ADMIN_COMMENT_TAG = ["Comment (Admin)"]
@@ -26,6 +36,9 @@ ADMIN_RESPONSES = {
 }
 
 
+# --------------------------------------------------------------------------
+# مشتری / عمومی
+# --------------------------------------------------------------------------
 class ProductCommentListCreateView(APIView):
     """GET: عمومی (بدون لاگین) | POST: فقط مشتری لاگین‌شده."""
 
@@ -45,17 +58,22 @@ class ProductCommentListCreateView(APIView):
 
     @extend_schema(
         tags=COMMENT_TAG,
-        summary="نظرات تأییدشده‌ی یک محصول",
-        description="برای همه قابل مشاهده است (بدون نیاز به لاگین).",
+        summary="نظرات تأییدشده‌ی یک محصول (با صفحه‌بندی)",
+        description="برای همه قابل مشاهده است (بدون نیاز به لاگین). جدیدترین اول.",
+        parameters=PAGE_PARAMS,
         responses={
-            200: CommentPublicSerializer(many=True),
-            404: OpenApiResponse(description="محصول پیدا نشد"),
+            200: PaginatedCommentPublicList,
+            404: OpenApiResponse(description="محصول یا صفحه پیدا نشد"),
         },
     )
-    def get(self, request:Request, slug):
+    def get(self, request, slug):
         product = get_object_or_404(Product, slug=slug)
-        comments = product.comments.filter(is_confirmed=True).select_related("customer")
-        return Response(CommentPublicSerializer(comments, many=True).data)
+        comments = (
+            product.comments.filter(is_confirmed=True)
+            .select_related("customer")
+            .order_by("-created_at", "-id")
+        )
+        return paginate(self, request, comments, CommentPublicSerializer)
 
     @extend_schema(
         tags=COMMENT_TAG,
@@ -69,7 +87,7 @@ class ProductCommentListCreateView(APIView):
             **AUTH_RESPONSES,
         },
     )
-    def post(self, request:Request, slug):
+    def post(self, request, slug):
         product = get_object_or_404(Product, slug=slug)
         serializer = CommentCreateSerializer(
             data=request.data, context={"request": request, "product": product}
@@ -95,16 +113,25 @@ class CustomerCommentBase(APIView):
 class MyCommentListView(CustomerCommentBase):
     @extend_schema(
         tags=COMMENT_TAG,
-        summary="نظرات من (با وضعیت تأیید)",
-        responses={200: CommentMineSerializer(many=True), **AUTH_RESPONSES},
+        summary="نظرات من (با وضعیت تأیید، با صفحه‌بندی)",
+        parameters=PAGE_PARAMS,
+        responses={
+            200: PaginatedCommentMineList,
+            404: OpenApiResponse(description="شماره‌ی صفحه نامعتبر"),
+            **AUTH_RESPONSES,
+        },
     )
-    def get(self, request:Request):
-        comments = Comment.objects.filter(customer=request.user).select_related("product")
-        return Response(CommentMineSerializer(comments, many=True).data)
+    def get(self, request):
+        comments = (
+            Comment.objects.filter(customer=request.user)
+            .select_related("product")
+            .order_by("-created_at", "-id")
+        )
+        return paginate(self, request, comments, CommentMineSerializer)
 
 
 class MyCommentDetailView(CustomerCommentBase):
-    def get_comment(self, request:Request, pk):
+    def get_comment(self, request, pk):
         return get_object_or_404(Comment, pk=pk, customer=request.user)
 
     @extend_schema(
@@ -119,7 +146,7 @@ class MyCommentDetailView(CustomerCommentBase):
             **AUTH_RESPONSES,
         },
     )
-    def patch(self, request:Request, pk):
+    def patch(self, request, pk):
         comment = self.get_comment(request, pk)
         serializer = CommentUpdateSerializer(comment, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -135,32 +162,38 @@ class MyCommentDetailView(CustomerCommentBase):
             **AUTH_RESPONSES,
         },
     )
-    def delete(self, request:Request, pk):
+    def delete(self, request, pk):
         self.get_comment(request, pk).delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+# --------------------------------------------------------------------------
+# ادمین
+# --------------------------------------------------------------------------
 class AdminCommentBase(APIView):
     authentication_classes = [UserJWTAuthentication]
-    permission_classes = [HasSectionPermission]
-    permission_section = "comments"
+    permission_classes = [IsAdminRole]
 
 
 class CommentManageListView(AdminCommentBase):
     @extend_schema(
         tags=ADMIN_COMMENT_TAG,
         summary="لیست همه‌ی نظرات (فقط ادمین)",
-        description="نظرات در انتظار تأیید اول می‌آیند.",
-        parameters=[CommentFilterSerializer],
-        responses={200: CommentAdminSerializer(many=True), **ADMIN_RESPONSES},
+        description="نظرات در انتظار تأیید اول می‌آیند. با صفحه‌بندی.",
+        parameters=[CommentFilterSerializer, *PAGE_PARAMS],
+        responses={
+            200: PaginatedCommentAdminList,
+            404: OpenApiResponse(description="شماره‌ی صفحه نامعتبر"),
+            **ADMIN_RESPONSES,
+        },
     )
-    def get(self, request:Request):
+    def get(self, request):
         filters = CommentFilterSerializer(data=request.query_params)
         filters.is_valid(raise_exception=True)
         params = filters.validated_data
 
         comments = Comment.objects.select_related("customer", "product").order_by(
-            "is_confirmed", "-created_at"
+            "is_confirmed", "-created_at", "-id"
         )
         if params.get("status") == "pending":
             comments = comments.filter(is_confirmed=False)
@@ -169,7 +202,7 @@ class CommentManageListView(AdminCommentBase):
         if "product" in params:
             comments = comments.filter(product__slug=params["product"])
 
-        return Response(CommentAdminSerializer(comments, many=True).data)
+        return paginate(self, request, comments, CommentAdminSerializer)
 
 
 class CommentManageDetailView(AdminCommentBase):
@@ -187,7 +220,7 @@ class CommentManageDetailView(AdminCommentBase):
             **ADMIN_RESPONSES,
         },
     )
-    def get(self, request:Request, pk):
+    def get(self, request, pk):
         return Response(CommentAdminSerializer(self.get_comment(pk)).data)
 
     @extend_schema(
@@ -201,7 +234,7 @@ class CommentManageDetailView(AdminCommentBase):
             **ADMIN_RESPONSES,
         },
     )
-    def patch(self, request:Request, pk):
+    def patch(self, request, pk):
         comment = self.get_comment(pk)
         serializer = CommentAdminUpdateSerializer(
             comment, data=request.data, partial=True
@@ -219,6 +252,6 @@ class CommentManageDetailView(AdminCommentBase):
             **ADMIN_RESPONSES,
         },
     )
-    def delete(self, request:Request, pk):
+    def delete(self, request, pk):
         self.get_comment(pk).delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

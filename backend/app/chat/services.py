@@ -5,7 +5,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count, F, Max, Q
 from django.utils import timezone
 
-from . import events
+from . import events, push
 from .files import CheckedFile
 from .models import Attachment, Conversation, ConversationMember, Message
 
@@ -172,6 +172,7 @@ def send_message(conversation, actor, text, checked_files, client_id=None) -> Me
             transaction.on_commit(
                 lambda: events.publish("message.new", conversation_id=conversation.pk, message_id=message.id)
             )
+            transaction.on_commit(lambda: push.enqueue(message.id))  # کاربر آفلاین: Web Push
     except Exception:
         for attachment in saved_attachments:
             attachment.file.storage.delete(attachment.file.name)

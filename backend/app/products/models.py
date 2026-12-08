@@ -38,6 +38,7 @@ class Product(models.Model):
     image = models.ImageField(upload_to="products/", blank=True, null=True)
     price = models.PositiveIntegerField()
     stock = models.PositiveIntegerField(default=0)
+    reserved = models.PositiveIntegerField(default=0, editable=False)
     description = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -53,7 +54,12 @@ class Product(models.Model):
     @property
     def has_discount(self):
         return self.discount > 0
-    
+
+    @property
+    def available_stock(self) -> int:
+        """قابل خرید = موجودی - رزروها (هرگز منفی نمی‌شود)."""
+        return max(self.stock - self.reserved, 0)
+
     class Meta:
         ordering = ["-created_at"]
 

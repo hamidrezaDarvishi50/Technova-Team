@@ -4,6 +4,7 @@ from accounts.models import Customer
 from django.urls import reverse
 from rest_framework import serializers
 
+from . import presence
 from .files import MAX_FILES_PER_MESSAGE, FileRejected, check_upload, clean_text
 from .models import Attachment, Conversation, Message
 
@@ -150,6 +151,7 @@ class ConversationSerializer(serializers.ModelSerializer):
     """context لازم: request، unread (دیکشنری شناسه‌ی گفتگو -> تعداد)."""
 
     peer = serializers.SerializerMethodField()
+    peer_presence = serializers.SerializerMethodField()
     unread_count = serializers.SerializerMethodField()
     last_message = serializers.SerializerMethodField()
     needs_reply = serializers.SerializerMethodField()
@@ -162,6 +164,7 @@ class ConversationSerializer(serializers.ModelSerializer):
             "id",
             "type",
             "peer",
+            "peer_presence",
             "unread_count",
             "needs_reply",
             "last_message",
@@ -185,6 +188,15 @@ class ConversationSerializer(serializers.ModelSerializer):
         if other is None:
             return {"type": "user", "id": None, "name": DELETED_NAME}
         return {"type": "user", "id": other.id, "name": display_name(other)}
+
+    def get_peer_presence(self, obj):
+        """{online, last_seen} فقط برای کارمند؛ مشتری هرگز وضعیت کارمندان را نمی‌بیند."""
+        if isinstance(self.viewer, Customer):
+            return None
+        if obj.type == Conversation.Type.SUPPORT:
+            return presence.snapshot("customer", obj.customer_id)
+        other = next((m.user_id for m in obj.members.all() if m.user_id != self.viewer.id), None)
+        return presence.snapshot("user", other) if other else None
 
     def get_unread_count(self, obj) -> int:
         return self.context.get("unread", {}).get(obj.id, 0)
@@ -270,3 +282,22 @@ class StaffBriefSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
     role = serializers.CharField()
+    online = serializers.BooleanField()
+    last_seen = serializers.DateTimeField(allow_null=True)
+
+
+class PushKeysSerializer(serializers.Serializer):
+    p256dh = serializers.CharField(max_length=200)
+    auth = serializers.CharField(max_length=100)
+
+
+class PushSubscribeSerializer(serializers.Serializer):
+    """همان خروجی `subscription.toJSON()` مرورگر."""
+
+    endpoint = serializers.CharField(max_length=1000)
+    keys = PushKeysSerializer()
+    expirationTime = serializers.FloatField(required=False, allow_null=True)
+
+
+class PushUnsubscribeSerializer(serializers.Serializer):
+    endpoint = serializers.CharField(max_length=1000)

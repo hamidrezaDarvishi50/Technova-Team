@@ -35,6 +35,7 @@ class ProductListSerializer(serializers.ModelSerializer):
     category_slug = serializers.CharField(source="category.slug", read_only=True)
     final_price = serializers.IntegerField(read_only=True)
     has_discount = serializers.BooleanField(read_only=True)
+    stock = serializers.IntegerField(source="available_stock", read_only=True)
 
     class Meta:
         model = Product
@@ -90,8 +91,9 @@ class ProductWriteSerializer(serializers.ModelSerializer):
             "description",
             "seo_title",
             "meta_description",
+            "reserved"
         ]
-        read_only_fields = ["id"]
+        read_only_fields = ["id", "reserved"]
 
     def validate_price(self, value):
         if value <= 0:
@@ -111,6 +113,13 @@ class ProductWriteSerializer(serializers.ModelSerializer):
         if old_name and old_name != new_name:
             instance.image.storage.delete(old_name)
         return instance
+    
+    def validate_stock(self, value):
+        if self.instance is not None and value < self.instance.reserved:
+            raise serializers.ValidationError(
+                f"موجودی نمی‌تواند کمتر از تعداد رزروشده ({self.instance.reserved}) باشد."
+            )
+        return value
 
 class ProductFilterSerializer(serializers.Serializer):
     """query params لیست محصولات."""

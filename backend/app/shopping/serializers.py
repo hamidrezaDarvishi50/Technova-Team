@@ -2,7 +2,7 @@ from accounts.models import Address
 from products.models import Product
 from rest_framework import serializers
 
-from .models import Cart, CartItem, Order, OrderItem, ShopSettings
+from .models import Cart, CartItem, Order, OrderItem, OrderStatusLog, ShopSettings
 
 
 # --------------------------------------------------------------------------
@@ -12,7 +12,7 @@ class CartItemSerializer(serializers.ModelSerializer):
     product = serializers.SlugRelatedField(slug_field="slug", read_only=True)
     product_name = serializers.CharField(source="product.name", read_only=True)
     image = serializers.ImageField(source="product.image", read_only=True)
-    stock = serializers.IntegerField(source="product.stock", read_only=True)
+    stock = serializers.IntegerField(source="product.available_stock", read_only=True)  # قابل خرید (بدون رزروها)
     unit_price = serializers.IntegerField(read_only=True)
     line_total = serializers.IntegerField(read_only=True)
     available = serializers.SerializerMethodField()
@@ -32,7 +32,7 @@ class CartItemSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_available(self, obj) -> bool:
-        return obj.quantity <= obj.product.stock
+        return obj.quantity <= obj.product.available_stock
 
 
 class CartSerializer(serializers.ModelSerializer):
@@ -87,8 +87,25 @@ class OrderListSerializer(serializers.ModelSerializer):
         return sum(item.quantity for item in obj.items.all())
 
 
+class OrderStatusLogSerializer(serializers.ModelSerializer):
+    """تاریخچه برای مشتری: بدون هویت کارمند."""
+
+    class Meta:
+        model = OrderStatusLog
+        fields = ["from_status", "to_status", "note", "created_at"]
+        read_only_fields = fields
+
+
+class OrderStatusLogAdminSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderStatusLog
+        fields = ["from_status", "to_status", "actor_type", "actor_id", "actor_name", "note", "created_at"]
+        read_only_fields = fields
+
+
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
+    status_history = OrderStatusLogSerializer(source="status_logs", many=True, read_only=True)
     discount_code = serializers.CharField(
         source="discount_code.code", read_only=True, allow_null=True
     )
@@ -111,6 +128,7 @@ class OrderSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
             "items",
+            "status_history",
         ]
         read_only_fields = fields
 
@@ -118,6 +136,7 @@ class OrderSerializer(serializers.ModelSerializer):
 class OrderAdminSerializer(OrderSerializer):
     customer_name = serializers.SerializerMethodField()
     customer_phone = serializers.CharField(source="customer.phone", read_only=True)
+    status_history = OrderStatusLogAdminSerializer(source="status_logs", many=True, read_only=True)
 
     class Meta(OrderSerializer.Meta):
         fields = OrderSerializer.Meta.fields + ["customer", "customer_name", "customer_phone"]

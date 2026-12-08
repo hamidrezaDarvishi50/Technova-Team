@@ -1,20 +1,19 @@
-from rest_framework.views import APIView
-from rest_framework.request import Request
-from rest_framework.response import Response
-from rest_framework import status
-
-from .serializers import DiscountCodeSerializer
-from .models import DiscountCode
-
-from drf_spectacular.utils import extend_schema, OpenApiResponse
-
 from accounts.authentication import UserJWTAuthentication
-from accounts.permission import IsAdminRole, HasSectionPermission
+from accounts.pagination import PAGE_PARAMS, paginate, paginated
+from accounts.permission import IsAdminRole
 from django.db.models import ProtectedError
 from django.shortcuts import get_object_or_404
+from drf_spectacular.utils import OpenApiResponse, extend_schema
+from rest_framework import status
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
+from .models import DiscountCode
+from .serializers import DiscountCodeSerializer
 
 TAG = ["Discount Code"]
+
+PaginatedDiscountCodeList = paginated(DiscountCodeSerializer)
 
 AUTH_RESPONSES = {
     401: OpenApiResponse(description="احراز هویت نشده"),
@@ -29,19 +28,23 @@ class DiscountCodeBaseView(APIView):
     """
 
     authentication_classes = [UserJWTAuthentication]
-    permission_classes = [HasSectionPermission]
-    permission_section = "discounts"
+    permission_classes = [IsAdminRole]
 
 
 class DiscountCodeListView(DiscountCodeBaseView):
     @extend_schema(
         tags=TAG,
-        summary="لیست کدهای تخفیف (فقط ادمین)",
-        responses={200: DiscountCodeSerializer(many=True), **AUTH_RESPONSES},
+        summary="لیست کدهای تخفیف (فقط ادمین، با صفحه‌بندی)",
+        parameters=PAGE_PARAMS,
+        responses={
+            200: PaginatedDiscountCodeList,
+            404: OpenApiResponse(description="شماره‌ی صفحه نامعتبر"),
+            **AUTH_RESPONSES,
+        },
     )
-    def get(self, request: Request):
-        codes = DiscountCode.objects.order_by("-created_at")
-        return Response(DiscountCodeSerializer(codes, many=True).data)
+    def get(self, request):
+        codes = DiscountCode.objects.order_by("-created_at", "-id")
+        return paginate(self, request, codes, DiscountCodeSerializer)
 
     @extend_schema(
         tags=TAG,
@@ -53,7 +56,7 @@ class DiscountCodeListView(DiscountCodeBaseView):
             **AUTH_RESPONSES,
         },
     )
-    def post(self, request: Request):
+    def post(self, request):
         serializer = DiscountCodeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -70,7 +73,7 @@ class DiscountCodeDetailView(DiscountCodeBaseView):
             **AUTH_RESPONSES,
         },
     )
-    def get(self, request:Request, pk):
+    def get(self, request, pk):
         code = get_object_or_404(DiscountCode, pk=pk)
         return Response(DiscountCodeSerializer(code).data)
 
@@ -85,7 +88,7 @@ class DiscountCodeDetailView(DiscountCodeBaseView):
             **AUTH_RESPONSES,
         },
     )
-    def patch(self, request:Request, pk):
+    def patch(self, request, pk):
         code = get_object_or_404(DiscountCode, pk=pk)
         serializer = DiscountCodeSerializer(code, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -102,7 +105,7 @@ class DiscountCodeDetailView(DiscountCodeBaseView):
             **AUTH_RESPONSES,
         },
     )
-    def delete(self, request:Request, pk):
+    def delete(self, request, pk):
         code = get_object_or_404(DiscountCode, pk=pk)
         try:
             code.delete()

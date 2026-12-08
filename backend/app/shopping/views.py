@@ -1,8 +1,6 @@
-from django.shortcuts import render
-
-# Create your views here.
 from accounts.authentication import CustomerJWTAuthentication, UserJWTAuthentication
-from accounts.permission import IsAdminRole, IsCustomer, HasSectionPermission
+from accounts.pagination import PAGE_PARAMS, paginate, paginated
+from accounts.permission import IsAdminRole, IsCustomer
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import OpenApiResponse, extend_schema
@@ -11,10 +9,25 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import SAFE_METHODS, AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.exceptions import PermissionDenied
+
 from . import services
 from .models import Cart, CartItem, Order, ShopSettings
-from .serializers import *
+from .serializers import (
+    CartAddSerializer,
+    CartQuantitySerializer,
+    CartSerializer,
+    OrderAdminSerializer,
+    OrderCreateSerializer,
+    OrderListSerializer,
+    OrderPreviewResponseSerializer,
+    OrderPreviewSerializer,
+    OrderSerializer,
+    OrderStatusSerializer,
+    ShippingPriceSerializer,
+)
+
+PaginatedOrderList = paginated(OrderListSerializer)
+PaginatedOrderAdminList = paginated(OrderAdminSerializer)
 
 CART_TAG = ["Cart"]
 ORDER_TAG = ["Order"]
@@ -29,7 +42,7 @@ ADMIN_AUTH = {
 
 def order_queryset():
     return Order.objects.select_related("discount_code", "customer").prefetch_related(
-        "items__product"
+        "items__product", "status_logs"
     )
 
 
@@ -40,10 +53,12 @@ class CustomerBase(APIView):
 
 class AdminBase(APIView):
     authentication_classes = [UserJWTAuthentication]
-    permission_classes = [HasSectionPermission]
-    permission_section = "orders"
+    permission_classes = [IsAdminRole]
 
 
+# --------------------------------------------------------------------------
+# سبد خرید (مشتری)
+# --------------------------------------------------------------------------
 class CartView(CustomerBase):
     @extend_schema(
         tags=CART_TAG,
@@ -89,9 +104,9 @@ class CartItemCreateView(CustomerBase):
                 cart=cart, product=product, defaults={"quantity": 0}
             )
             new_quantity = item.quantity + quantity
-            if new_quantity > product.stock:
+            if new_quantity > product.available_stock:
                 raise ValidationError(
-                    {"quantity": f"موجودی کافی نیست (موجودی: {product.stock})."}
+                    {"quantity": f"موجودی کافی نیست (موجودی: {product.available_stock})."}
                 )
             item.quantity = new_quantity
             item.save(update_fields=["quantity"])
@@ -126,9 +141,9 @@ class CartItemDetailView(CustomerBase):
         serializer.is_valid(raise_exception=True)
         quantity = serializer.validated_data["quantity"]
 
-        if quantity > item.product.stock:
+        if quantity > item.product.available_stock:
             raise ValidationError(
-                {"quantity": f"موجودی کافی نیست (موجودی: {item.product.stock})."}
+                {"quantity": f"موجودی کافی نیست (موجودی: {item.product.available_stock})."}
             )
         item.quantity = quantity
         item.save(update_fields=["quantity"])
@@ -151,15 +166,23 @@ class CartItemDetailView(CustomerBase):
         return Response(CartSerializer(cart, context={"request": request}).data)
 
 
+# --------------------------------------------------------------------------
+# سفارش (مشتری)
+# --------------------------------------------------------------------------
 class OrderListCreateView(CustomerBase):
     @extend_schema(
         tags=ORDER_TAG,
-        summary="لیست سفارش‌های من",
-        responses={200: OrderListSerializer(many=True), **AUTH},
+        summary="لیست سفارش‌های من (با صفحه‌بندی)",
+        parameters=PAGE_PARAMS,
+        responses={200: PaginatedOrderList, 404: OpenApiResponse(description="شماره‌ی صفحه نامعتبر"), **AUTH},
     )
     def get(self, request):
-        orders = Order.objects.filter(customer=request.user).prefetch_related("items")
-        return Response(OrderListSerializer(orders, many=True).data)
+        orders = (
+            Order.objects.filter(customer=request.user)
+            .prefetch_related("items")
+            .order_by("-created_at", "-id")
+        )
+        return paginate(self, request, orders, OrderListSerializer)
 
     @extend_schema(
         tags=ORDER_TAG,
@@ -251,21 +274,29 @@ class OrderCancelView(CustomerBase):
         return Response(OrderSerializer(order).data)
 
 
+# --------------------------------------------------------------------------
+# مدیریت سفارش‌ها (ادمین)
+# --------------------------------------------------------------------------
 class OrderManageListView(AdminBase):
     @extend_schema(
         tags=ADMIN_ORDER_TAG,
-        summary="لیست همه‌ی سفارش‌ها (فقط ادمین)",
-        parameters=[OrderStatusSerializer],
-        responses={200: OrderAdminSerializer(many=True), **ADMIN_AUTH},
+        summary="لیست همه‌ی سفارش‌ها (فقط ادمین، با صفحه‌بندی)",
+        parameters=[OrderStatusSerializer, *PAGE_PARAMS],
+        responses={
+            200: PaginatedOrderAdminList,
+            400: OpenApiResponse(description="وضعیت نامعتبر"),
+            404: OpenApiResponse(description="شماره‌ی صفحه نامعتبر"),
+            **ADMIN_AUTH,
+        },
     )
     def get(self, request):
-        orders = order_queryset().order_by("-created_at")
+        orders = order_queryset().order_by("-created_at", "-id")
         wanted = request.query_params.get("status")
         if wanted:
             if wanted not in Order.Status.values:
                 raise ValidationError({"status": "وضعیت نامعتبر است."})
             orders = orders.filter(status=wanted)
-        return Response(OrderAdminSerializer(orders, many=True).data)
+        return paginate(self, request, orders, OrderAdminSerializer)
 
 
 class OrderManageDetailView(AdminBase):
@@ -300,18 +331,17 @@ class OrderManageDetailView(AdminBase):
     def patch(self, request, pk):
         serializer = OrderStatusSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        new_status = serializer.validated_data["status"]
-        if not request.user.can_set_order_status(new_status):
-            raise PermissionDenied("شما اجازه‌ی تغییر سفارش به این وضعیت را ندارید.")
-        services.change_status(pk, serializer.validated_data["status"])
+
+        services.change_status(pk, serializer.validated_data["status"], actor=request.user)
         order = order_queryset().get(pk=pk)
         return Response(OrderAdminSerializer(order).data)
 
 
+# --------------------------------------------------------------------------
+# هزینه‌ی ارسال
+# --------------------------------------------------------------------------
 class ShippingPriceView(APIView):
     """GET: عمومی | PATCH: فقط ادمین."""
-    
-    permission_section = "settings"
 
     def _is_safe_request(self):
         request = getattr(self, "request", None)
@@ -325,7 +355,7 @@ class ShippingPriceView(APIView):
     def get_permissions(self):
         if self._is_safe_request():
             return [AllowAny()]
-        return [HasSectionPermission()]
+        return [IsAdminRole()]
 
     @extend_schema(
         tags=ORDER_TAG,

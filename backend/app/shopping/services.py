@@ -1,21 +1,24 @@
+# services.py اپ shopping: منطق کسب‌وکار (محاسبه، ثبت سفارش، رزرو موجودی، تغییر وضعیت، تاریخچه)
+#
+# موجودی:
+#   stock     = موجودی فیزیکی (ادمین تعیین می‌کند؛ فقط موقع completed کم می‌شود)
+#   reserved  = مجموع تعداد کالاهای سفارش‌های فعال (pending / paid / shipped)
+#   قابل خرید = stock - reserved   (Product.available_stock)
+#
+# چرخه‌ی رزرو: ثبت سفارش ← رزرو | لغو یا انقضا ← آزاد شدن | completed ← کم شدن از stock + آزاد شدن رزرو
+# Order.stock_reserved نشان می‌دهد این سفارش الان رزرو دارد (آزاد/کم کردن دوباره‌ی همان سفارش ممکن نیست).
+
+from accounts.models import Customer
 from finance.models import DiscountCode  # اگر اسم اپ تخفیف فرق دارد عوض کن
-from django.db import transaction, IntegrityError
+from django.db import transaction
 from django.db.models import F
+from django.db.models.functions import Greatest
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from products.models import Product
 from rest_framework.exceptions import ValidationError
 
-from .models import Cart, Order, OrderItem, ShopSettings
-from accounts.models import Customer
-from rest_framework.exceptions import APIException
-
-
-class PendingOrderExists(APIException):
-    status_code = 409
-    default_detail = "شما یک سفارش در انتظار پرداخت دارید."
-    default_code = "pending_order_exists"
-    
+from .models import Cart, Order, OrderItem, OrderStatusLog, ShopSettings
 
 S = Order.Status
 
@@ -27,6 +30,41 @@ ALLOWED_TRANSITIONS = {
     S.COMPLETED.value: set(),
     S.CANCELLED.value: set(),
 }
+
+EXPIRED_NOTE = "لغو خودکار: مهلت پرداخت تمام شد."
+
+
+# --------------------------------------------------------------------------
+# تاریخچه‌ی وضعیت
+# --------------------------------------------------------------------------
+def _actor_info(actor):
+    """(actor_type, actor_id, actor_name). actor=None یعنی سیستم (مثلاً تسک Celery)."""
+    if actor is None:
+        return OrderStatusLog.ActorType.SYSTEM, None, ""
+    if isinstance(actor, Customer):
+        kind = OrderStatusLog.ActorType.CUSTOMER
+    else:
+        kind = OrderStatusLog.ActorType.STAFF
+    name = (
+        getattr(actor, "full_name", "")
+        or getattr(actor, "username", "")
+        or getattr(actor, "phone", "")
+        or ""
+    )
+    return kind, actor.pk, str(name)[:100]
+
+
+def _log(order: Order, from_status: str, to_status: str, actor=None, note: str = "") -> None:
+    kind, actor_id, actor_name = _actor_info(actor)
+    OrderStatusLog.objects.create(
+        order=order,
+        from_status=from_status,
+        to_status=to_status,
+        actor_type=kind,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        note=note[:255],
+    )
 
 
 # --------------------------------------------------------------------------
@@ -40,7 +78,7 @@ def get_cart(customer) -> Cart:
 # --------------------------------------------------------------------------
 # محاسبه‌ی مبلغ‌ها
 # --------------------------------------------------------------------------
-def find_discount_code(raw, customer_id):
+def find_discount_code(raw):
     code = (raw or "").strip()
     if not code:
         return None
@@ -52,14 +90,6 @@ def find_discount_code(raw, customer_id):
         raise ValidationError({"discount_code": "کد تخفیف منقضی شده است."})
     if discount.used_count >= discount.quantity:
         raise ValidationError({"discount_code": "ظرفیت استفاده از این کد تمام شده است."})
-
-    already_used = (
-        Order.objects.filter(customer_id=customer_id, discount_code=discount)
-        .exclude(status=S.CANCELLED.value)
-        .exists()
-    )
-    if already_used:
-        raise ValidationError({"discount_code": "شما قبلاً از این کد تخفیف استفاده کرده‌اید."})
     return discount
 
 
@@ -79,9 +109,9 @@ def validate_cart(cart: Cart):
         raise ValidationError({"cart": "سبد خرید خالی است."})
 
     problems = [
-        f"«{item.product.name}» (موجودی: {item.product.stock})"
+        f"«{item.product.name}» (موجودی: {item.product.available_stock})"
         for item in items
-        if item.quantity > item.product.stock
+        if item.quantity > item.product.available_stock
     ]
     if problems:
         raise ValidationError({"cart": "موجودی کافی نیست: " + "، ".join(problems)})
@@ -91,7 +121,7 @@ def validate_cart(cart: Cart):
 def calculate_totals(cart: Cart, code_raw=None) -> dict:
     items = validate_cart(cart)
     items_price = sum(item.line_total for item in items)
-    discount = find_discount_code(code_raw, cart.customer_id)
+    discount = find_discount_code(code_raw)
     discount_amount = compute_discount_amount(discount, items_price)
     shipping_price = ShopSettings.load().shipping_price
 
@@ -106,29 +136,54 @@ def calculate_totals(cart: Cart, code_raw=None) -> dict:
 
 
 # --------------------------------------------------------------------------
+# رزرو / آزادسازی موجودی (فقط داخل transaction.atomic صدا زده شود)
+# --------------------------------------------------------------------------
+def _lock_products(product_ids) -> dict:
+    # قفل به ترتیب id تا بین دو درخواست هم‌زمان deadlock پیش نیاید
+    return {
+        p.pk: p
+        for p in Product.objects.select_for_update()
+        .filter(pk__in=sorted(set(product_ids)))
+        .order_by("pk")
+    }
+
+
+def _reserve_stock(items) -> None:
+    """items: آیتم‌های سبد. روی داده‌ی قفل‌شده دوباره چک می‌کند (جلوی دو خریدار هم‌زمان آخرین کالا)."""
+    locked = _lock_products([item.product_id for item in items])
+    problems = [
+        f"«{locked[item.product_id].name}» (موجودی: {locked[item.product_id].available_stock})"
+        for item in items
+        if item.quantity > locked[item.product_id].available_stock
+    ]
+    if problems:
+        raise ValidationError({"cart": "موجودی کافی نیست: " + "، ".join(problems)})
+    for item in items:
+        Product.objects.filter(pk=item.product_id).update(reserved=F("reserved") + item.quantity)
+
+
+def _release_stock(order: Order) -> None:
+    if not order.stock_reserved:
+        return
+    items = list(order.items.all())
+    _lock_products([item.product_id for item in items])
+    for item in items:
+        Product.objects.filter(pk=item.product_id).update(
+            reserved=Greatest(F("reserved") - item.quantity, 0)
+        )
+    order.stock_reserved = False
+
+
+# --------------------------------------------------------------------------
 # ثبت سفارش
 # --------------------------------------------------------------------------
 @transaction.atomic
 def create_order(customer, address, code_raw=None) -> Order:
-    # قفل ردیف مشتری: دو درخواست هم‌زمان یک مشتری پشت سر هم اجرا می‌شن
-    Customer.objects.select_for_update().get(pk=customer.pk)
-
-    pending_id = (
-        Order.objects.filter(customer=customer, status=S.PENDING.value)
-        .values_list("id", flat=True)
-        .first()
-    )
-    if pending_id is not None:
-        raise PendingOrderExists(
-            {
-                "detail": "شما یک سفارش در انتظار پرداخت دارید. ابتدا آن را پرداخت یا لغو کنید.",
-                "pending_order_id": pending_id,
-            }
-        )
-
     cart = get_cart(customer)
     totals = calculate_totals(cart, code_raw)
     discount = totals["discount"]
+
+    _reserve_stock(totals["items"])  # اگر کافی نباشد ValidationError و کل تراکنش برمی‌گردد
 
     if discount is not None:
         # رزرو ظرفیت کد به‌صورت اتمیک (در درخواست‌های هم‌زمان بیشتر از ظرفیت مصرف نشود)
@@ -138,26 +193,18 @@ def create_order(customer, address, code_raw=None) -> Order:
         if not reserved:
             raise ValidationError({"discount_code": "ظرفیت استفاده از این کد تمام شده است."})
 
-    try:
-        with transaction.atomic():  # savepoint برای گرفتن خطای constraint
-            order = Order.objects.create(
-                customer=customer,
-                address=address,
-                shipping_address=address.address,
-                shipping_postal_code=address.postal_code,
-                discount_code=discount,
-                discount_amount=totals["discount_amount"],
-                shipping_price=totals["shipping_price"],
-                items_price=totals["items_price"],
-                total_price=totals["total_price"],
-            )
-    except IntegrityError:
-        if discount is None:
-            raise
-        raise ValidationError(
-            {"discount_code": "شما قبلاً از این کد تخفیف استفاده کرده‌اید."}
-        )
-
+    order = Order.objects.create(
+        customer=customer,
+        address=address,
+        shipping_address=address.address,
+        shipping_postal_code=address.postal_code,
+        discount_code=discount,
+        discount_amount=totals["discount_amount"],
+        shipping_price=totals["shipping_price"],
+        items_price=totals["items_price"],
+        total_price=totals["total_price"],
+        stock_reserved=True,
+    )
     OrderItem.objects.bulk_create(
         [
             OrderItem(
@@ -171,35 +218,33 @@ def create_order(customer, address, code_raw=None) -> Order:
         ]
     )
     cart.items.all().delete()
+    _log(order, "", S.PENDING.value, customer, "ثبت سفارش")
     return order
 
 
 # --------------------------------------------------------------------------
 # لغو و تغییر وضعیت
 # --------------------------------------------------------------------------
-def _cancel(order: Order) -> Order:
+def _cancel(order: Order, actor=None, note: str = "") -> Order:
+    previous = order.status
     if order.discount_code_id:
         # ظرفیت کد تخفیف برگردد
         DiscountCode.objects.filter(
             pk=order.discount_code_id, used_count__gt=0
         ).update(used_count=F("used_count") - 1)
+    _release_stock(order)  # رزرو آزاد می‌شود و stock_reserved=False
 
     order.status = S.CANCELLED.value
     order.cancelled_at = timezone.now()
-    order.save(update_fields=["status", "cancelled_at", "updated_at"])
+    order.save(update_fields=["status", "cancelled_at", "stock_reserved", "updated_at"])
+    _log(order, previous, S.CANCELLED.value, actor, note)
     return order
 
 
 def _deduct_stock(order: Order) -> None:
-    """کم کردن موجودی و افزودن به فروش، فقط موقع completed."""
+    """کم کردن موجودی و افزودن به فروش، فقط موقع completed (و آزاد شدن رزروِ همین سفارش)."""
     items = list(order.items.all())
-    product_ids = sorted(item.product_id for item in items)
-
-    # قفل به ترتیب id تا بین دو درخواست هم‌زمان deadlock پیش نیاید
-    locked = {
-        p.pk: p
-        for p in Product.objects.select_for_update().filter(pk__in=product_ids).order_by("pk")
-    }
+    locked = _lock_products([item.product_id for item in items])
     for item in items:
         product = locked[item.product_id]
         if product.stock < item.quantity:
@@ -213,10 +258,14 @@ def _deduct_stock(order: Order) -> None:
             )
 
     for item in items:
-        Product.objects.filter(pk=item.product_id).update(
-            stock=F("stock") - item.quantity,
-            sold_count=F("sold_count") + item.quantity,
-        )
+        updates = {
+            "stock": F("stock") - item.quantity,
+            "sold_count": F("sold_count") + item.quantity,
+        }
+        if order.stock_reserved:
+            updates["reserved"] = Greatest(F("reserved") - item.quantity, 0)
+        Product.objects.filter(pk=item.product_id).update(**updates)
+    order.stock_reserved = False
 
 
 @transaction.atomic
@@ -226,30 +275,7 @@ def customer_cancel(order_id: int, customer) -> Order:
     )
     if order.status != S.PENDING.value:
         raise ValidationError({"status": "فقط سفارش‌های در انتظار پرداخت قابل لغو هستند."})
-    return _cancel(order)
-
-
-@transaction.atomic
-def change_status(order_id: int, new_status: str) -> Order:
-    order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
-
-    if new_status == order.status:
-        return order
-    if new_status not in ALLOWED_TRANSITIONS[order.status]:
-        raise ValidationError(
-            {"status": f"تغییر وضعیت از «{order.status}» به «{new_status}» مجاز نیست."}
-        )
-
-    if new_status == S.CANCELLED.value:
-        return _cancel(order)
-    if new_status == S.PAID.value:
-        order.paid_at = timezone.now()
-    elif new_status == S.COMPLETED.value:
-        _deduct_stock(order)
-
-    order.status = new_status
-    order.save(update_fields=["status", "paid_at", "updated_at"])
-    return order
+    return _cancel(order, customer, "لغو توسط مشتری")
 
 
 @transaction.atomic
@@ -260,5 +286,31 @@ def expire_order(order_id: int) -> bool:
     ).first()
     if order is None:
         return False
-    _cancel(order)  # ظرفیت کد تخفیف هم برمی‌گردد
+    _cancel(order, None, EXPIRED_NOTE)  # رزرو و ظرفیت کد تخفیف هم برمی‌گردد
     return True
+
+
+@transaction.atomic
+def change_status(order_id: int, new_status: str, actor=None) -> Order:
+    """actor: کارمندی که تغییر را انجام می‌دهد (برای تاریخچه)؛ None یعنی سیستم."""
+    order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
+
+    if new_status == order.status:
+        return order
+    if new_status not in ALLOWED_TRANSITIONS[order.status]:
+        raise ValidationError(
+            {"status": f"تغییر وضعیت از «{order.status}» به «{new_status}» مجاز نیست."}
+        )
+
+    if new_status == S.CANCELLED.value:
+        return _cancel(order, actor)
+    previous = order.status
+    if new_status == S.PAID.value:
+        order.paid_at = timezone.now()
+    elif new_status == S.COMPLETED.value:
+        _deduct_stock(order)
+
+    order.status = new_status
+    order.save(update_fields=["status", "paid_at", "stock_reserved", "updated_at"])
+    _log(order, previous, new_status, actor)
+    return order
