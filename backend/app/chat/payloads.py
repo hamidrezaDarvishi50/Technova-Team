@@ -1,4 +1,3 @@
-# chat/payloads.py
 # ساخت محتوای رویداد برای «یک بیننده‌ی مشخص» (sync؛ از داخل consumer با database_sync_to_async صدا زده می‌شود).
 
 from .access import has_access

@@ -44,7 +44,6 @@ def get_or_create_direct(user_a, user_b) -> tuple[Conversation, bool]:
     except IntegrityError:
         return Conversation.objects.get(direct_key=key), False
 
-
 # --------------------------------------------------------------------------
 # خوانده شدن
 # --------------------------------------------------------------------------

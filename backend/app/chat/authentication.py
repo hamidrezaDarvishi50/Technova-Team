@@ -1,4 +1,3 @@
-# chat/authentication.py
 # چت هم برای کارمند (User) و هم برای مشتری (Customer) است؛ نوع توکن از claim «actor» خوانده می‌شود.
 
 from accounts.authentication import UserJWTAuthentication
@@ -6,7 +5,6 @@ from accounts.models import Customer
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import InvalidToken
-from rest_framework_simplejwt.settings import api_settings
 
 ACTOR_USER = "user"
 ACTOR_CUSTOMER = "customer"
@@ -20,11 +18,11 @@ class ChatJWTAuthentication(JWTAuthentication):
         if actor != ACTOR_CUSTOMER:
             raise InvalidToken("نوع توکن نامعتبر است.")
 
-        try:
-            customer_id = validated_token[api_settings.USER_ID_CLAIM]
-        except KeyError:
-            raise InvalidToken("توکن شناسه‌ی کاربر ندارد.")
-        customer = Customer.objects.filter(**{api_settings.USER_ID_FIELD: customer_id}).first()
+        # توکن مشتری در accounts.authentication.tokens_for_customer با claim «customer_id» ساخته می‌شود
+        customer_id = validated_token.get("customer_id")
+        if customer_id is None:
+            raise InvalidToken("توکن شناسه‌ی مشتری ندارد.")
+        customer = Customer.objects.filter(pk=customer_id).first()
         if customer is None:
             raise AuthenticationFailed("کاربر یافت نشد.", code="user_not_found")
         if not customer.is_active:

@@ -1,4 +1,3 @@
-# chat/push.py
 # اعلان Web Push برای کاربر «آفلاین» (بدون اتصال WebSocket).
 #
 # امنیت:

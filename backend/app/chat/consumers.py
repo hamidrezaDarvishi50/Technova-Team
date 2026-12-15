@@ -1,4 +1,3 @@
-# chat/consumers.py
 # یک WebSocket برای هر کلاینت: /ws/chat/?ticket=<one-time-ticket>
 #
 # سرور -> کلاینت:
