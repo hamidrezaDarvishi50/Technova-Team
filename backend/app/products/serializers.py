@@ -91,7 +91,7 @@ class ProductWriteSerializer(serializers.ModelSerializer):
             "description",
             "seo_title",
             "meta_description",
-            "reserved"
+            "reserved",
         ]
         read_only_fields = ["id", "reserved"]
 
@@ -149,6 +149,16 @@ class ProductFilterSerializer(serializers.Serializer):
         if low is not None and high is not None and low > high:
             raise serializers.ValidationError("min_price نباید بزرگ‌تر از max_price باشد.")
         return attrs
+
+class ProductAdminDetailSerializer(ProductDetailSerializer):
+    """خروجی ادمین بعد از ساخت/ویرایش: موجودی فیزیکی + رزرو."""
+
+    physical_stock = serializers.IntegerField(source="stock", read_only=True)
+    reserved = serializers.IntegerField(read_only=True)
+
+    class Meta(ProductDetailSerializer.Meta):
+        fields = ProductDetailSerializer.Meta.fields + ["physical_stock", "reserved"]
+        read_only_fields = fields
 
 class FavoriteAddSerializer(serializers.Serializer):
 
