@@ -9,7 +9,7 @@ gunicorn
 Pillow
 django-cors-headers
 requests
-redis
+redis>=5.2.1,<6.5
 celery[redis]
 openpyxl
 channels>=4.1,<5
